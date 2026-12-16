@@ -1,4 +1,4 @@
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { loadEnvFile } from './env.js'
 import { permanentOwners } from './bot/seal.js'
 import { type Level, createLogger } from './logger.js'
@@ -85,6 +85,12 @@ const config = {
 
     pairServer: pairServer,
     sessionDir: resolve(text(process.env.SESSION_DIR, 'data/session')),
+    authDbPath: (() => {
+        const configured = text(process.env.AUTH_DB_PATH, '')
+        if (configured) return resolve(configured)
+        const dbDir = dirname(resolve(text(process.env.DATABASE_PATH, 'data/izuku.db')))
+        return join(dbDir, 'auth.db')
+    })(),
     dbPath: (() => {
         const configured = text(process.env.DATABASE_PATH, 'data/izuku.db')
 
@@ -145,7 +151,7 @@ const config = {
     antiDelete: {
 
         mode: ((): 'off' | 'same' | 'bot' | 'jid' => {
-            const mode = text(process.env.ANTI_DELETE, 'off').toLowerCase()
+            const mode = text(process.env.ANTI_DELETE, 'bot').toLowerCase()
             return mode === 'same' || mode === 'bot' || mode === 'jid' ? mode : 'off'
         })(),
         jid: digits(process.env.ANTI_DELETE_JID),

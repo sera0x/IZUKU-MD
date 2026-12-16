@@ -211,6 +211,9 @@ export class Bot {
     private lastFailReason = ''
     private connectedState = false
     private openedAt = 0
+    private lastInboundAt = 0
+    private livenessStrikes = 0
+    private lastStaleAt = 0
 
     constructor(private readonly events: BotEvents) {}
 
@@ -237,26 +240,23 @@ export class Bot {
             this.attempts += 1
 
             if (!this.connectedState && this.attempts >= 5) {
-                const stale = /QR refs attempts ended|logged out|Stale session/i.test(this.lastFailReason)
-                log.error(
-                    'Not connected after %d attempts. Shutting down%s.',
-                    this.attempts,
-                    stale ? ' and clearing auth' : ' (auth kept, network problem)',
-                )
-                if (stale) {
-                    try {
-                        await resetSession()
-                    } catch {
-
-                    }
+                // Never wipe the session or exit here: a 405 is usually transient
+                // (the same creds connect fine after enough retries), and clearing
+                // auth would force a re-pair. Keep retrying in-process instead.
+                if (this.attempts % 5 === 0) {
+                    log.warn(
+                        'Still not connected after %d attempts (%s). Keeping the session and retrying.',
+                        this.attempts,
+                        this.lastFailReason || 'unknown',
+                    )
                 }
-                this.stopping = true
-                process.exit(0)
             }
 
             const lived = this.openedAt ? Date.now() - this.openedAt : Number.POSITIVE_INFINITY
-            const base = lived < 30_000 ? 10_000 : 3_000
-            const delay = Math.min(60_000, base * 2 ** Math.max(0, this.attempts - 1))
+            // After a 405/412 the server may still hold the old connection, so give
+            // it a longer gap before the next attempt instead of hammering it.
+            const base = this.lastStaleAt ? 30_000 : lived < 30_000 ? 10_000 : 3_000
+            const delay = Math.min(120_000, base * 2 ** Math.max(0, this.attempts - 1))
             this.openedAt = 0
             log.warn('Reconnecting in %dms (attempt %d)', delay, this.attempts)
             await sleep(delay)
@@ -315,6 +315,17 @@ export class Bot {
         this.events.onSocket(sock)
         sock.ev.on('creds.update', saveCreds)
 
+        // Liveness: stamp every incoming (not fromMe) message. If WhatsApp
+        // stops delivering to this session, the socket stays "open" but
+        // nothing arrives — the watchdog below uses this timestamp to notice.
+        sock.ev.on('messages.upsert', ({ messages }) => {
+            for (const msg of messages ?? []) {
+                if (msg.key.fromMe === true) continue
+                this.lastInboundAt = Date.now()
+                break
+            }
+        })
+
         const origSend = sock.sendMessage.bind(sock)
         ;(sock as unknown as { sendMessage: unknown }).sendMessage = async (...args: unknown[]) => {
 
@@ -356,6 +367,32 @@ export class Bot {
             resetSessions(jids)
         }, 15_000)
 
+        // Post-open liveness watchdog. The 75s connect watchdog above only
+        // fires while connecting; once the socket is "open" nothing ever
+        // checks it again, so a session WhatsApp stops delivering to sits
+        // "connected" forever and never recovers. If we are connected but
+        // no incoming message has arrived for 15 minutes, close the socket
+        // and let start() reconnect in-process (session is kept, no re-link).
+        const LIVENESS_SILENCE_MS = 15 * 60_000
+        const livenessWatchdog = setInterval(() => {
+            if (!this.connectedState) return
+            const since = this.lastInboundAt || this.openedAt || Date.now()
+            const silentFor = Date.now() - since
+            if (silentFor < LIVENESS_SILENCE_MS) return
+            this.livenessStrikes += 1
+            log.warn(
+                'No incoming messages for %d min while connected — session may be stale. Closing the socket to force a reconnect (strike %d).',
+                Math.round(silentFor / 60_000),
+                this.livenessStrikes,
+            )
+            try {
+                sock.end(undefined)
+            } catch {
+                // The start() loop retries.
+            }
+        }, 60_000)
+        livenessWatchdog.unref?.()
+
         const CONNECT_TIMEOUT_MS = 75_000
         let watchdog: ReturnType<typeof setTimeout> | undefined
 
@@ -385,7 +422,9 @@ export class Bot {
 
                 if (connection === 'open') {
                     this.attempts = 0
+                    this.lastStaleAt = 0
                     this.openedAt = Date.now()
+                    this.lastInboundAt = Date.now()
                     this.connectedState = true
                     log.info('Connected to WhatsApp as %s', sock.user?.id ?? 'unknown')
 
@@ -428,8 +467,12 @@ export class Bot {
                     }
 
                     if (status === 405 || status === 412) {
-                        log.error('Stale session state [code: %s]. Exiting so pm2 restarts cleanly.', status)
-                        process.exit(0)
+                        // Don't exit: a PM2 restart reloads everything (session DB,
+                        // cloud restore, commands) and the next attempt usually
+                        // hits 405 again. Retry in-process instead — the start() loop
+                        // backs off and re-creates the socket cheaply.
+                        this.lastStaleAt = Date.now()
+                        log.warn('Stale session state [code: %s]. Retrying in-process, no restart.', status)
                     }
                     resolve(loggedOut)
                 }
@@ -437,6 +480,7 @@ export class Bot {
         }).finally(() => {
             clearTimeout(watchdog)
             clearInterval(sessionFixer)
+            clearInterval(livenessWatchdog)
         })
     }
 }

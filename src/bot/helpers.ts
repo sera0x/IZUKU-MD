@@ -185,6 +185,96 @@ export async function convert(buffer: Buffer, inputExt: string, outputExt: strin
     }
 }
 
+export async function mediaSeconds(file: string): Promise<number | null> {
+    const parse = (text: string): number | null => {
+        const times = [...text.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)]
+        const last = times[times.length - 1]
+        if (!last) return null
+        return Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3])
+    }
+
+    try {
+        const { stderr } = await exec(FFMPEG, ['-hide_banner', '-i', file, '-f', 'null', '-'], {
+            maxBuffer: 16 * 1024 * 1024,
+            timeout: 60_000,
+        })
+        return parse(stderr)
+    } catch (error) {
+        const stderr = (error as { stderr?: string }).stderr
+        return stderr ? parse(stderr) : null
+    }
+}
+
+export async function slideshowVideo(
+    images: Buffer[],
+    audio?: Buffer | null,
+    secondsPerImage = 3,
+): Promise<Buffer> {
+    if (!images.length) throw new Error('No images for the slideshow')
+    const dir = await mkdtemp(join(tmpdir(), 'izuku-slides-'))
+
+    try {
+        const frames: string[] = []
+        for (const [index, image] of images.entries()) {
+            const name = `frame${String(index).padStart(3, '0')}.jpg`
+            await sharp(image)
+                .rotate()
+                .resize(720, 1280, { fit: 'contain', background: '#000000' })
+                .jpeg({ quality: 88 })
+                .toFile(join(dir, name))
+            frames.push(join(dir, name))
+        }
+
+        let track: string | null = null
+        let trackSeconds: number | null = null
+        if (audio?.length) {
+            track = join(dir, 'audio.mp3')
+            await writeFile(track, audio)
+            trackSeconds = await mediaSeconds(track)
+        }
+
+        const perImage = trackSeconds
+            ? Math.min(10, Math.max(1.5, trackSeconds / frames.length))
+            : secondsPerImage
+        const total = trackSeconds && trackSeconds > 0 ? trackSeconds : perImage * frames.length
+
+        const output = join(dir, 'slideshow.mp4')
+        const args = ['-hide_banner', '-loglevel', 'error', '-y']
+        for (const frame of frames) args.push('-loop', '1', '-t', perImage.toFixed(3), '-i', frame)
+        if (track) args.push('-stream_loop', '-1', '-i', track)
+
+        const filters = [
+            ...frames.map((_, index) => `[${index}:v]fps=12,format=yuv420p[v${index}]`),
+            `${frames.map((_, index) => `[v${index}]`).join('')}concat=n=${frames.length}:v=1:a=0[v]`,
+        ].join(';')
+
+        args.push('-filter_complex', filters, '-map', '[v]')
+        if (track) args.push('-map', `${frames.length}:a`, '-c:a', 'aac', '-b:a', '96k')
+        else args.push('-an')
+
+        args.push(
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'stillimage',
+            '-crf',
+            '28',
+            '-t',
+            total.toFixed(3),
+            '-movflags',
+            '+faststart',
+            output,
+        )
+
+        await exec(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 })
+        return await readFile(output)
+    } finally {
+        await rm(dir, { recursive: true, force: true })
+    }
+}
+
 export const toSticker = (buffer: Buffer, inputExt: string, animated: boolean): Promise<Buffer> =>
     convert(buffer, inputExt, 'webp', [
         ...(animated ? ['-t', '6', '-r', '12'] : []),

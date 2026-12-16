@@ -175,3 +175,15 @@ export function migrateCreds(): void {
         log.warn('Could not encrypt the stored session: %s', (error as Error).message)
     }
 }
+
+// Re-exported for the DB-backed auth store (sqlite-auth.ts), which keeps
+// the same creds encryption and Buffer JSON encoding as the file vault.
+export { replacer as bufferReplacer, reviver as bufferReviver }
+
+export function encryptSession(plaintext: string): string {
+    return encrypt(deploymentKey(), plaintext)
+}
+
+export function decryptSession(payload: string): string {
+    return decrypt(deploymentKey(), payload)
+}

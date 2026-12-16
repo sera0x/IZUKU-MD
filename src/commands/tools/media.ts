@@ -1,5 +1,5 @@
 import { ari } from '../../bot/registry.js'
-import { convert, jidToNumber, toImage, toMp3, toMp4, toSticker } from '../../bot/helpers.js'
+import { convert, jidToNumber, slideshowVideo, toImage, toMp3, toMp4, toSticker } from '../../bot/helpers.js'
 import { normalizeTarget, resolveTarget, targetName, identityAliases } from '../../bot/group-utils.js'
 
 const extensionFor = (mimetype: string): string => {
@@ -268,7 +268,7 @@ async function fetchMedia(url: string, limit = MAX_DOWNLOAD_BYTES): Promise<Buff
 
 ari({
     name: 'tiktok',
-    description: 'Download a TikTok video or photo slideshow (no watermark)',
+    description: 'Download a TikTok video; photo posts become a slideshow video (no watermark)',
     category: 'media',
     aliases: ['tt', 'ttdl', 'tikwm'],
     usage: 'tiktok <link>',
@@ -314,15 +314,39 @@ ari({
 
         const slides = (data.images ?? []).map(absoluteMedia).filter((src): src is string => Boolean(src))
         if (slides.length) {
-            const shown = slides.slice(0, 5)
-            for (const [index, slide] of shown.entries()) {
-                const buffer = await fetchMedia(slide)
-                if (!buffer) continue
-                await ctx.sock.sendMessage(
-                    ctx.chat,
-                    { image: buffer, caption: index === 0 ? `${caption}\n🖼️ ${slides.length} photo(s)` : undefined },
-                    { quoted: index === 0 ? ctx.msg : undefined },
-                )
+            const shown = slides.slice(0, 12)
+            const musicUrl = absoluteMedia(data.music)
+            const [downloads, audio] = await Promise.all([
+                Promise.all(shown.map((slide) => fetchMedia(slide))),
+                musicUrl ? fetchMedia(musicUrl) : Promise.resolve(null),
+            ])
+            const frames = downloads.filter((frame): frame is Buffer => Boolean(frame))
+
+            if (frames.length) {
+                const note = `📸 ${slides.length} photo(s)`
+                try {
+                    const video = await slideshowVideo(frames, audio)
+                    if (video.length && video.length <= MAX_DOWNLOAD_BYTES) {
+                        await ctx.sock.sendMessage(
+                            ctx.chat,
+                            { video, mimetype: 'video/mp4', gifPlayback: false },
+                            { quoted: ctx.msg },
+                        )
+                        await ctx.reply(`${caption}\n${note}`)
+                        return
+                    }
+                } catch {
+                    null
+                }
+
+                for (const [index, frame] of frames.slice(0, 5).entries()) {
+                    await ctx.sock.sendMessage(
+                        ctx.chat,
+                        { image: frame },
+                        { quoted: index === 0 ? ctx.msg : undefined },
+                    )
+                }
+                await ctx.reply(`${caption}\n${note}`)
             }
             return
         }
@@ -339,11 +363,8 @@ ari({
             return
         }
 
-        await ctx.sock.sendMessage(
-            ctx.chat,
-            { video, mimetype: 'video/mp4', caption },
-            { quoted: ctx.msg },
-        )
+        await ctx.sock.sendMessage(ctx.chat, { video, mimetype: 'video/mp4' }, { quoted: ctx.msg })
+        await ctx.reply(caption)
     },
 })
 

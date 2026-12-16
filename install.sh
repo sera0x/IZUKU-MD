@@ -10,7 +10,8 @@ set -euo pipefail
 REPO_URL="${IZUKU_REPO:-https://github.com/sera0x/IZUKU-MD.git}"
 DIR="${IZUKU_DIR:-$HOME/izuku}"
 PAIR_SERVER="${PAIR_SERVER:-https://pair.dkit.name.ng}"
-NODE_MAJOR_MIN="${NODE_MAJOR_MIN:-20}"
+NODE_MAJOR_MIN="${NODE_MAJOR_MIN:-22}"
+NODE_MINOR_MIN="${NODE_MINOR_MIN:-5}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 START_AFTER_INSTALL="${START_AFTER_INSTALL:-0}"
 OWNER_NUMBER="${OWNER_NUMBER:-}"
@@ -115,6 +116,19 @@ detect_os() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# node:sqlite (the built-in database driver) landed in node 22.5. Without it the
+# bot falls back to a native module, which needs a full C++ toolchain.
+node_version_ok() {
+    have node || return 1
+    local v major minor
+    v="$(node -v | sed 's/^v//')"
+    major="$(printf '%s' "$v" | cut -d. -f1)"
+    minor="$(printf '%s' "$v" | cut -d. -f2)"
+    [ "${major:-0}" -gt "$NODE_MAJOR_MIN" ] 2>/dev/null && return 0
+    [ "${major:-0}" -eq "$NODE_MAJOR_MIN" ] 2>/dev/null && [ "${minor:-0}" -ge "$NODE_MINOR_MIN" ] 2>/dev/null && return 0
+    return 1
+}
+
 check_prereqs() {
     info "checking prerequisites"
     NEED=()
@@ -122,13 +136,8 @@ check_prereqs() {
     have curl  || NEED+=("curl")
     have unzip || NEED+=("unzip")
     have ffmpeg || NEED+=("ffmpeg")
-    if ! have gcc || ! have make; then NEED+=("build tools"); fi
-    have python3 || have python || NEED+=("python3")
-
-    local node_major=0
-    if have node; then node_major="$(node -v | sed 's/^v//' | cut -d. -f1)"; fi
-    if [ "${node_major:-0}" -lt "$NODE_MAJOR_MIN" ] 2>/dev/null; then
-        NEED+=("node ${NODE_MAJOR_MIN}+")
+    if ! node_version_ok; then
+        NEED+=("node ${NODE_MAJOR_MIN}.${NODE_MINOR_MIN}+")
     fi
 
     if [ "${#NEED[@]}" -eq 0 ]; then
@@ -191,9 +200,7 @@ install_system_deps() {
 }
 
 install_node() {
-    local major=0
-    if have node; then major="$(node -v | sed 's/^v//' | cut -d. -f1)"; fi
-    [ "${major:-0}" -ge "$NODE_MAJOR_MIN" ] 2>/dev/null && { ok "node $(node -v)"; return 0; }
+    node_version_ok && { ok "node $(node -v)"; return 0; }
 
     info "installing node ${NODE_MAJOR_MIN}.x"
     case "$PKG" in
@@ -212,6 +219,7 @@ install_node() {
         brew)   brew install node >>"$LOG_FILE" 2>&1 ;;
     esac
     have node || die "node install failed — see $LOG_FILE"
+    node_version_ok || warn "node $(node -v) is older than ${NODE_MAJOR_MIN}.${NODE_MINOR_MIN} — the bot needs the built-in SQLite driver"
     ok "node $(node -v)"
 }
 
@@ -615,6 +623,11 @@ start_bot() {
         ok "$PM2_NAME is online"
     else
         warn "$PM2_NAME is not online yet ($status) — check: pm2 logs $PM2_NAME"
+        local errlog="$HOME/.pm2/logs/$PM2_NAME-error.log"
+        if [ -f "$errlog" ] && tail -40 "$errlog" 2>/dev/null | grep -qi "segmentation fault"; then
+            warn "the runtime crashed with a segmentation fault — a broken native module or an out-of-memory box, not a config problem"
+            warn "fix: check \"node -v\" (needs ${NODE_MAJOR_MIN}.${NODE_MINOR_MIN}+), then \"rm -rf node_modules && npm install && npm run build\""
+        fi
     fi
 }
 

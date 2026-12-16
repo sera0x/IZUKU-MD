@@ -8,7 +8,26 @@ const fs = require('fs')
 const path = require('path')
 const QRCode = require('qrcode')
 
-const B = require('/root/izuku/node_modules/baileys')
+// Baileys is loaded straight from a bot checkout (the site pairs with the same
+// transport the bot ships). The chat workspace used to be that checkout, but it
+// is not guaranteed to have node_modules installed, so try the deploy trees too.
+const BA_PATH = [
+    '/root/izuku-public/node_modules/baileys',
+    '/root/izuku-plain/node_modules/baileys',
+    '/root/izuku/node_modules/baileys',
+].find((candidate) => {
+    try {
+        require.resolve(candidate)
+        return true
+    } catch {
+        return false
+    }
+})
+if (!BA_PATH) {
+    console.error('izuku-pair: no baileys install found (run npm install in a bot checkout)')
+    process.exit(1)
+}
+const B = require(BA_PATH)
 const {
     default: makeWASocket,
     useMultiFileAuthState,
@@ -21,8 +40,31 @@ const PORT = process.env.PORT || 3000
 const BASE = '/root/izuku-pair-web/sessions'
 const STATS = '/root/izuku-pair-web/stats.json'
 const REPO = 'https://github.com/sera0x/IZUKU-MD'
+
+const SUPPORT_GROUP = 'https://chat.whatsapp.com/LX81tezyiR60hpDmQacWdX?s=cl&p=i&mlu=4&ilr=4&iam=2'
+const DEVELOPER = 'https://wa.me/2349051178294'
+
+const WELCOME_TEXT = [
+    '*🍃 IZUKU-MD — linked*',
+    '',
+    '*✅ Session id ready*',
+    'It was sent in the message above, on its own, so a tap copies only the code.',
+    '',
+    '*📥 Deploy in 3 steps*',
+    '1. Open *config.env*',
+    `2. Paste the code after *SESSION_ID=*`,
+    '3. Start the bot — it pulls the session once and the code stops working',
+    '',
+    '*⚠️ Keep it private*',
+    'Anyone holding the code can take over the linked WhatsApp account.',
+    '',
+    '*🆘 Support*',
+    `▸ Group: ${SUPPORT_GROUP}`,
+    `▸ Developer: ${DEVELOPER}`,
+].join('\n')
+
 const DEV = 'https://github.com/sera0x'
-const SUPPORT = 'https://chat.whatsapp.com/IDrlKbb18zoEbdh4Xl4Bh2?s=cl&p=i&mlu=4&ilr=4&iam=2'
+const SUPPORT = 'https://chat.whatsapp.com/LX81tezyiR60hpDmQacWdX?s=cl&p=i&mlu=4&ilr=4&iam=2'
 const JOB_TTL = 4 * 60 * 1000
 const FONT_DIR = path.join(__dirname, 'fonts')
 fs.mkdirSync(BASE, { recursive: true })
@@ -439,6 +481,7 @@ ${brand()}
 <div class="hero-bottom">
 <div class="hero-copy">
 <p class="lede load" style="--d:.17s">One WhatsApp link, one single-use key for your bot. Use the code or scan the QR. The id works once, then it is wiped from the server.</p>
+<p class="hint load" style="--d:.21s">If your bot is unresponsive after deploying, retry linking to get a new session id.</p>
 <form class="pair-form load" action="/start" method="get" style="--d:.25s">
 <label for="phone">WhatsApp number</label>
 <div class="field-row">
@@ -785,6 +828,18 @@ function expireJob(job, message) {
     try { job.sock?.end(undefined) } catch {}
 }
 
+// `sock.user.id` comes back device-qualified (`2348012345678:12@s.whatsapp.net`).
+// Sending to the device jid is what dropped session ids into a stranger's chat:
+// address the bare phone jid so the id always lands in the linked account's own
+// chat ("Message yourself").
+function selfChatJid(job, sock) {
+    const me = String(sock.user?.id || '')
+    const bare = me.split('@')[0].split(':')[0].replace(/\D/g, '')
+    if (/^\d{7,15}$/.test(bare)) return bare + '@s.whatsapp.net'
+    const phone = String(job.phone || '').replace(/\D/g, '')
+    return /^\d{7,15}$/.test(phone) ? phone + '@s.whatsapp.net' : ''
+}
+
 async function connectJob(job) {
     if (job.token || job.error || job.connecting) return
     if (Date.now() > job.deadline) { expireJob(job, 'This pairing window expired. Start again.'); return }
@@ -858,24 +913,71 @@ async function connectJob(job) {
             job.code = null
             job.qr = null
             job.qrSvg = null
-            await new Promise((r) => setTimeout(r, 2000))
             if (job.error) return
             try {
-                const creds = fs.readFileSync(path.join(dir, 'creds.json'), 'utf8')
-                JSON.parse(creds)
+                // Do NOT bundle yet. Bundling ~2s after link (the old flow) shipped
+                // an incomplete session: lid-mappings / tctokens / app-state keys
+                // only arrive during the post-link sync and after the first sends,
+                // so restored bots connected but went deaf within hours. Send first,
+                // let the session dir settle, bundle LAST.
                 const token = 'IZUKU-' + crypto.randomBytes(6).toString('hex').toUpperCase()
-                fs.writeFileSync(path.join(BASE, token), Buffer.from(creds).toString('base64'))
+                const jid = selfChatJid(job, sock)
+                // Initial sync window before any send.
+                await new Promise((r) => setTimeout(r, 8000))
+                if (job.error) return
+                if (jid) {
+                    try {
+                        await sock.sendMessage(jid, { text: '*🍃 IZUKU-MD — linked*\nBuilding your session id…' })
+                    } catch {}
+                }
+                // Wait until the session dir stops changing (sync + send keys
+                // flushed), at least ~12s and at most ~45s after the send.
+                const dirSignature = () => fs.readdirSync(dir).sort().map((name) => {
+                    try { const st = fs.statSync(path.join(dir, name)); return name + ':' + st.size + ':' + Math.round(st.mtimeMs) } catch { return name }
+                }).join('|')
+                let lastSig = dirSignature()
+                let stablePolls = 0
+                const settleStart = Date.now()
+                while (Date.now() - settleStart < 45000) {
+                    await new Promise((r) => setTimeout(r, 2000))
+                    if (job.error) return
+                    const sig = dirSignature()
+                    stablePolls = sig === lastSig ? stablePolls + 1 : 0
+                    lastSig = sig
+                    if (stablePolls >= 3 && Date.now() - settleStart >= 12000) break
+                }
+                try { await saveCreds() } catch {}
+                // Bundle the WHOLE session dir (creds + Signal session / pre-keys /
+                // sender keys / lid-mappings / tctokens), not just creds.json.
+                const files = {}
+                for (const name of fs.readdirSync(dir)) {
+                    const full = path.join(dir, name)
+                    if (!fs.statSync(full).isFile()) continue
+                    files[name] = fs.readFileSync(full, 'utf8')
+                }
+                if (!files['creds.json']) throw new Error('Session has no creds.json.')
+                const creds = JSON.parse(files['creds.json'])
+                // QR/pair-code bundles ship registered=false, which makes the bot
+                // retry the consumed SESSION_ID on every reconnect. It IS registered.
+                creds.registered = true
+                files['creds.json'] = JSON.stringify(creds)
+                const bundle = Buffer.from(JSON.stringify({ v: 2, files }), 'utf8').toString('base64')
+                fs.writeFileSync(path.join(BASE, token), bundle)
                 job.token = token
-                job.raw = Buffer.from(creds).toString('base64')
+                job.raw = bundle
                 job.status = ''
                 job.error = null
                 clearTimeout(job.timer)
                 bumpStats()
-                // Send the session id + welcome to the linked number, like other bots do, then close.
+                // The id goes out on its own message so copying it on a phone grabs
+                // only the code, then the welcome text follows separately. The token
+                // file already exists by now, so deploying immediately cannot 404.
                 try {
-                    const jid = job.phone.replace(/[^0-9]/g, '') + '@s.whatsapp.net'
-                    await sock.sendMessage(jid, { text: token + '\n\nContact developer concerning any bot related issue: wa.me/2349051178294' })
-                    await new Promise((r) => setTimeout(r, 3000))
+                    if (!jid) throw new Error('Linked WhatsApp account is unavailable.')
+                    await sock.sendMessage(jid, { text: token })
+                    await new Promise((r) => setTimeout(r, 1500))
+                    await sock.sendMessage(jid, { text: WELCOME_TEXT })
+                    await new Promise((r) => setTimeout(r, 3500))
                 } catch {}
                 try { sock.end(undefined) } catch {}
             } catch (e) { job.error = 'Could not build the session: ' + e.message }

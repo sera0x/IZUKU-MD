@@ -52,7 +52,7 @@ ari({
                         '-ss', String(part * 90), '-t', '90',
                         '-vf',
                         'scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,unsharp=5:5:0.6:5:5:0,fps=30,format=yuv420p',
-                        '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
+                        '-c:v', 'libx264', '-preset', 'veryfast', '-threads', '1', '-crf', '17',
                         '-maxrate', '12M', '-bufsize', '24M', '-profile:v', 'high', '-level', '4.1',
                         '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart',
                     ])

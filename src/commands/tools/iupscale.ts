@@ -2,6 +2,7 @@ import { ari } from '../../bot/registry.js'
 import { convert } from '../../bot/helpers.js'
 
 const MAX_INPUT_BYTES = 25 * 1024 * 1024
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024
 const MAX_SIDE = 4096
 
 const extensionFor = (mimetype: string): string => {
@@ -13,16 +14,43 @@ const extensionFor = (mimetype: string): string => {
 
 ari({
     name: 'iupscale',
-    description: 'Enlarge an image 2x or 4x with sharpening',
+    description: 'Enlarge an image 2x/4x, or make a video Status-ready 1080x1920',
     category: 'tools',
     aliases: ['upscale', 'hd'],
-    usage: 'iupscale [2|4] — reply to an image',
+    usage: 'upscale [2|4] — reply to an image, or a video sent as document for raw quality',
     cooldownMs: 5000,
     run: async (ctx) => {
         const factor = ctx.args[0] === '4' ? 4 : 2
         const media = await ctx.downloadQuoted()
-        if (!media || !media.mimetype.startsWith('image/')) {
-            await ctx.reply('Reply to an image with ' + ctx.prefix + 'iupscale [2|4] 🛑')
+        if (!media || (!media.mimetype.startsWith('image/') && !media.mimetype.startsWith('video/'))) {
+            await ctx.reply('Reply to an image or video with ' + ctx.prefix + 'upscale. Send video as document first for raw quality 🛑')
+            return
+        }
+        if (media.mimetype.startsWith('video/')) {
+            if (media.buffer.byteLength > MAX_VIDEO_BYTES) {
+                await ctx.reply('That video is too large to upscale. 🛑')
+                return
+            }
+            await ctx.react('⏳')
+            try {
+                const ext = media.mimetype.includes('quicktime') ? 'mov' : 'mp4'
+                const out = await convert(media.buffer, ext, 'mp4', [
+                    '-vf',
+                    'scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,unsharp=5:5:0.6:5:5:0,fps=30,format=yuv420p',
+                    '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
+                    '-maxrate', '12M', '-bufsize', '24M', '-profile:v', 'high', '-level', '4.1',
+                    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart',
+                ])
+                await ctx.sock.sendMessage(
+                    ctx.chat,
+                    { video: out, mimetype: 'video/mp4', caption: '🎬 *Status-ready 1080x1920*' },
+                    { quoted: ctx.msg },
+                )
+                await ctx.react('✅')
+            } catch (error) {
+                await ctx.react('🛑')
+                await ctx.reply(`Upscale failed: ${(error as Error).message} 🛑`)
+            }
             return
         }
         if (media.buffer.byteLength > MAX_INPUT_BYTES) {

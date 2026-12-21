@@ -540,8 +540,8 @@ export function attachGroupHandler(sock: WASocket): void {
 }
 
 export function attachCallHandler(sock: WASocket): void {
-    if (!config.features.antiCall) return
     sock.ev.on('call', async (calls) => {
+        if (!config.features.antiCall) return
         for (const call of calls) {
             if (call.status !== 'offer') continue
             await sock.rejectCall(call.id, call.from).catch(() => undefined)

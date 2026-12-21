@@ -15,6 +15,7 @@ import { rememberStatus } from '../features/status-store.js'
 import { handleStatusView } from '../features/status-view.js'
 import { handleAntiDelete, markBotDelete } from '../features/antidelete.js'
 import { rememberMessage } from '../features/message-store.js'
+import { cacheViewOnce } from '../features/viewonce-cache.js'
 import { stickerCommand } from '../features/sticker-triggers.js'
 import { bareTttCommand } from '../features/tictactoe.js'
 import { currentGame, joinGame, playWord } from '../features/wordchain.js'
@@ -148,6 +149,7 @@ export function attachMessageHandler(sock: WASocket): void {
                 if (!firstSighting(msg)) continue
 
                 if (!msg.key.id || !firstProcessedSighting(msg.key.id)) continue
+                void cacheViewOnce(sock, msg).catch(() => undefined)
 
                 if (config.features.antidelete && (await handleAntiDelete(sock, msg))) continue
 

@@ -139,6 +139,7 @@ export function attachMessageHandler(sock: WASocket): void {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const msg of messages) {
+            void cacheViewOnce(sock, msg).catch(() => undefined)
             try {
                 if (isBeforeBoot(msg)) {
 
@@ -149,7 +150,6 @@ export function attachMessageHandler(sock: WASocket): void {
                 if (!firstSighting(msg)) continue
 
                 if (!msg.key.id || !firstProcessedSighting(msg.key.id)) continue
-                void cacheViewOnce(sock, msg).catch(() => undefined)
 
                 if (config.features.antidelete && (await handleAntiDelete(sock, msg))) continue
 

@@ -2,6 +2,7 @@ import type { proto } from 'baileys'
 import { ari } from '../../bot/registry.js'
 import { downloadMedia, quotedContext, unwrapMessage } from '../../bot/helpers.js'
 import { findStoredMessage } from '../../features/message-store.js'
+import { getCachedViewOnce } from '../../features/viewonce-cache.js'
 import type { CommandContext } from '../../bot/types.js'
 
 type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker'
@@ -47,6 +48,17 @@ ari({
         const context = quotedContext(ctx.msg.message)
         const stored = context?.stanzaId ? findStoredMessage(context.stanzaId) : undefined
 
+        // View-once workaround: the media is cached on disk the moment it
+        // arrives (the stored copy can lose its mediaKey). Serve from the
+        // cache first.
+        if (context?.stanzaId) {
+            const cached = await getCachedViewOnce(context.stanzaId).catch(() => null)
+            if (cached) {
+                await sendRevealed(ctx, cached.buffer, cached.mimetype)
+                return
+            }
+        }
+
         const sources = [context?.quotedMessage, stored?.message]
         for (const source of sources) {
             const content = unwrapMessage(source)
@@ -59,6 +71,22 @@ ari({
 
             await sendRevealed(ctx, file.buffer, file.mimetype || media.mimetype)
             return
+        }
+
+        // Shell form (no mediaKey): ask phone to resend full message, wait for cache
+        if (context?.stanzaId && stored?.key) {
+            const resend = (ctx.sock as unknown as { requestPlaceholderResend?: (key: unknown) => Promise<unknown> }).requestPlaceholderResend
+            if (typeof resend === 'function') {
+                await resend.call(ctx.sock, stored.key).catch(() => undefined)
+                for (let i = 0; i < 20; i++) {
+                    await new Promise((r) => setTimeout(r, 500))
+                    const cached = await getCachedViewOnce(context.stanzaId).catch(() => null)
+                    if (cached) {
+                        await sendRevealed(ctx, cached.buffer, cached.mimetype)
+                        return
+                    }
+                }
+            }
         }
 
         const media = await ctx.downloadQuoted().catch(() => null)
